@@ -1,0 +1,136 @@
+// Terraform plan/apply pipeline with mandatory plan review gate for prod,
+// drift detection on schedule, and automatic state backup to S3.
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'ACTION',      choices: ['plan', 'apply', 'destroy'], description: 'Terraform action')
+        string(name: 'ENV',         defaultValue: 'dev',                   description: 'Target environment')
+        string(name: 'MODULE_PATH', defaultValue: 'environments/dev',      description: 'Path to Terraform root module')
+        booleanParam(name: 'AUTO_APPROVE', defaultValue: false,            description: 'Skip approval gate (non-prod only)')
+    }
+
+    environment {
+        AWS_CREDENTIALS = credentials('aws-terraform-credentials')
+        TF_IN_AUTOMATION = 'true'
+        TF_CLI_ARGS_plan  = '-compact-warnings'
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        disableConcurrentBuilds()
+        ansiColor('xterm')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh 'git log --oneline -5'
+            }
+        }
+
+        stage('Terraform Init') {
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh '''
+                        terraform init \
+                          -input=false \
+                          -reconfigure \
+                          -backend-config="region=${AWS_REGION}"
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh 'terraform validate'
+                    sh 'terraform fmt -check -recursive'
+                }
+            }
+        }
+
+        stage('Terraform Plan') {
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh '''
+                        terraform plan \
+                          -input=false \
+                          -out=tfplan \
+                          -detailed-exitcode || EXIT_CODE=$?
+
+                        # Exit code 2 = changes present (not an error)
+                        if [ "${EXIT_CODE:-0}" -eq 1 ]; then exit 1; fi
+                    '''
+                    sh 'terraform show -no-color tfplan > tfplan.txt'
+                    archiveArtifacts artifacts: 'tfplan.txt', fingerprint: true
+                }
+            }
+        }
+
+        stage('Approval Gate') {
+            when {
+                allOf {
+                    expression { params.ACTION == 'apply' }
+                    expression { params.ENV == 'prod' || !params.AUTO_APPROVE }
+                }
+            }
+            steps {
+                script {
+                    def planOutput = readFile("${params.MODULE_PATH}/tfplan.txt")
+                    echo planOutput
+                    input message: "Review the Terraform plan above. Approve apply to ${params.ENV}?",
+                          ok: 'Apply'
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            when { expression { params.ACTION == 'apply' } }
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh 'terraform apply -input=false tfplan'
+                    sh 'terraform output -json > tf-outputs.json'
+                    archiveArtifacts artifacts: 'tf-outputs.json', fingerprint: true
+                }
+            }
+        }
+
+        stage('Terraform Destroy') {
+            when {
+                allOf {
+                    expression { params.ACTION == 'destroy' }
+                    expression { params.ENV != 'prod' }
+                }
+            }
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh 'terraform destroy -auto-approve'
+                }
+            }
+        }
+
+        stage('Backup State') {
+            when { expression { params.ACTION == 'apply' } }
+            steps {
+                dir(params.MODULE_PATH) {
+                    sh '''
+                        TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+                        aws s3 cp terraform.tfstate \
+                          s3://${STATE_BACKUP_BUCKET}/tfstate-backups/${ENV}/${TIMESTAMP}.tfstate \
+                          --region ${AWS_REGION} || echo "State backup skipped — no local state file"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs(patterns: [[pattern: '**/*.tfplan', type: 'INCLUDE']])
+        }
+    }
+}

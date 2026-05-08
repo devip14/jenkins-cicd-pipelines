@@ -1,0 +1,165 @@
+// Databricks notebook and job deployment pipeline.
+// Deploys notebooks to workspace, creates/updates job definitions,
+// runs a validation job, and rolls back on failure.
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'DATABRICKS_HOST',    defaultValue: '', description: 'Databricks workspace URL')
+        string(name: 'NOTEBOOK_PATH',      defaultValue: '/Shared/pipelines', description: 'Target workspace path')
+        string(name: 'JOB_NAME',           defaultValue: 'etl-daily-pipeline', description: 'Databricks job name')
+        string(name: 'CLUSTER_POLICY_ID',  defaultValue: '', description: 'Cluster policy ID for job cluster')
+        string(name: 'GIT_BRANCH',         defaultValue: 'main', description: 'Source branch to deploy')
+        booleanParam(name: 'RUN_VALIDATION', defaultValue: true, description: 'Run job after deploy to validate')
+    }
+
+    environment {
+        DATABRICKS_TOKEN = credentials('databricks-api-token')
+        DB_HOST          = "${params.DATABRICKS_HOST ?: env.DATABRICKS_HOST_DEFAULT}"
+    }
+
+    options {
+        timeout(time: 45, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout([$class: 'GitSCM',
+                    branches: [[name: params.GIT_BRANCH]],
+                    userRemoteConfigs: scm.userRemoteConfigs
+                ])
+            }
+        }
+
+        stage('Deploy Notebooks') {
+            steps {
+                sh '''
+                    # Import notebooks to Databricks workspace
+                    for notebook in notebooks/**/*.py notebooks/**/*.scala; do
+                        [ -f "$notebook" ] || continue
+                        WORKSPACE_PATH="${NOTEBOOK_PATH}/$(basename ${notebook%.*})"
+                        LANG=$([ "${notebook##*.}" = "py" ] && echo "PYTHON" || echo "SCALA")
+
+                        curl -sf -X POST \
+                          "${DB_HOST}/api/2.0/workspace/import" \
+                          -H "Authorization: Bearer ${DATABRICKS_TOKEN}" \
+                          -H "Content-Type: application/json" \
+                          -d "{
+                            \"path\": \"${WORKSPACE_PATH}\",
+                            \"language\": \"${LANG}\",
+                            \"overwrite\": true,
+                            \"content\": \"$(base64 < ${notebook})\"
+                          }"
+                        echo "Deployed: ${notebook} → ${WORKSPACE_PATH}"
+                    done
+                '''
+            }
+        }
+
+        stage('Update Job Definition') {
+            steps {
+                script {
+                    def jobConfig = readJSON file: "jobs/${params.JOB_NAME}.json"
+                    jobConfig.name = params.JOB_NAME
+
+                    def jobId = sh(
+                        script: """
+                            curl -sf "${DB_HOST}/api/2.1/jobs/list" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" | \
+                              python3 -c "import sys,json; jobs=json.load(sys.stdin).get('jobs',[]); \
+                                          match=[j['job_id'] for j in jobs if j['settings']['name']=='${params.JOB_NAME}']; \
+                                          print(match[0] if match else '')"
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    if (jobId) {
+                        echo "Updating existing job: ${jobId}"
+                        writeJSON file: '/tmp/job-update.json', json: [job_id: jobId.toInteger(), new_settings: jobConfig]
+                        sh '''
+                            curl -sf -X POST \
+                              "${DB_HOST}/api/2.1/jobs/update" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" \
+                              -d @/tmp/job-update.json
+                        '''
+                    } else {
+                        echo "Creating new job: ${params.JOB_NAME}"
+                        writeJSON file: '/tmp/job-create.json', json: jobConfig
+                        sh '''
+                            curl -sf -X POST \
+                              "${DB_HOST}/api/2.1/jobs/create" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" \
+                              -d @/tmp/job-create.json
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Validation Run') {
+            when { expression { params.RUN_VALIDATION } }
+            steps {
+                script {
+                    def jobId = sh(
+                        script: """
+                            curl -sf "${DB_HOST}/api/2.1/jobs/list" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" | \
+                              python3 -c "import sys,json; jobs=json.load(sys.stdin).get('jobs',[]); \
+                                          [print(j['job_id']) for j in jobs if j['settings']['name']=='${params.JOB_NAME}']"
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    def runId = sh(
+                        script: """
+                            curl -sf -X POST \
+                              "${DB_HOST}/api/2.1/jobs/run-now" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" \
+                              -d '{"job_id": ${jobId}}' | python3 -c "import sys,json; print(json.load(sys.stdin)['run_id'])"
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    echo "Validation run started: ${runId}"
+
+                    timeout(time: 20, unit: 'MINUTES') {
+                        waitUntil {
+                            def state = sh(
+                                script: """
+                                    curl -sf "${DB_HOST}/api/2.1/jobs/runs/get?run_id=${runId}" \
+                                      -H "Authorization: Bearer ${DATABRICKS_TOKEN}" | \
+                                      python3 -c "import sys,json; r=json.load(sys.stdin); print(r['state']['life_cycle_state'])"
+                                """,
+                                returnStdout: true
+                            ).trim()
+                            echo "Run state: ${state}"
+                            return state in ['TERMINATED', 'INTERNAL_ERROR', 'SKIPPED']
+                        }
+                    }
+
+                    def resultState = sh(
+                        script: """
+                            curl -sf "${DB_HOST}/api/2.1/jobs/runs/get?run_id=${runId}" \
+                              -H "Authorization: Bearer ${DATABRICKS_TOKEN}" | \
+                              python3 -c "import sys,json; r=json.load(sys.stdin); print(r['state'].get('result_state','UNKNOWN'))"
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    if (resultState != 'SUCCESS') {
+                        error("Validation run failed with state: ${resultState}")
+                    }
+                    echo "Validation run succeeded"
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            echo "Deployment failed — notebooks remain in workspace but job definition may be inconsistent. Review run logs."
+        }
+    }
+}

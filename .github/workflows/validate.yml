@@ -1,0 +1,39 @@
+name: Validate Jenkinsfiles
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-jenkinsfiles:
+    name: Lint Jenkinsfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Jenkinsfile syntax
+        run: |
+          # Check all Jenkinsfiles parse without obvious syntax errors
+          find pipelines -name "Jenkinsfile" | while read f; do
+            echo "Checking: $f"
+            # Basic groovy syntax check via Jenkins CLI (if available) or grep patterns
+            grep -n "pipeline {" "$f" || { echo "MISSING: pipeline block in $f"; exit 1; }
+            grep -n "stages {" "$f" || { echo "MISSING: stages block in $f"; exit 1; }
+            grep -n "agent " "$f"  || { echo "MISSING: agent directive in $f"; exit 1; }
+            echo "  OK: $f"
+          done
+
+      - name: Check shell scripts
+        run: |
+          find scripts -name "*.sh" | while read f; do
+            echo "Checking: $f"
+            bash -n "$f" && echo "  OK: $f"
+          done
+
+      - name: ShellCheck
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: './scripts'
+          severity: warning

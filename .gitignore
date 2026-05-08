@@ -1,0 +1,5 @@
+.env
+*.tfstate
+*.tfplan
+*.log
+.DS_Store

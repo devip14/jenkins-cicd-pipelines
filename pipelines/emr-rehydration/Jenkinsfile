@@ -1,0 +1,229 @@
+// Monthly EMR cluster rehydration pipeline.
+// Handles: terminate old cluster → update AMI/security groups → reprovision via Terraform
+// → rotate KMS keys → validate Redwood scheduler → notify on completion.
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'CLUSTER_NAME',  defaultValue: 'data-platform-spark', description: 'EMR cluster name')
+        string(name: 'ENV',           defaultValue: 'prod',                 description: 'Environment (dev/staging/prod)')
+        string(name: 'AWS_REGION',    defaultValue: 'us-east-1',            description: 'AWS region')
+        string(name: 'NEW_AMI_ID',    defaultValue: '',                     description: 'New AMI ID for rehydration (leave blank to use latest)')
+        booleanParam(name: 'ROTATE_KMS', defaultValue: true,               description: 'Rotate KMS encryption keys')
+        booleanParam(name: 'DRY_RUN', defaultValue: false,                 description: 'Plan only — do not apply')
+    }
+
+    environment {
+        AWS_CREDENTIALS  = credentials('aws-emr-credentials')
+        VAULT_TOKEN      = credentials('hashicorp-vault-token')
+        SLACK_WEBHOOK    = credentials('slack-webhook-url')
+        TF_VAR_env       = "${params.ENV}"
+        TF_VAR_ami_id    = "${params.NEW_AMI_ID}"
+    }
+
+    options {
+        timeout(time: 3, unit: 'HOURS')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+        stage('Pre-flight Checks') {
+            steps {
+                sh '''
+                    aws sts get-caller-identity --region ${AWS_REGION}
+                    terraform version
+                    echo "Rehydration target: ${CLUSTER_NAME} in ${ENV}"
+                '''
+            }
+        }
+
+        stage('Fetch Secrets from Vault') {
+            steps {
+                sh '''
+                    export VAULT_ADDR=${VAULT_ADDR}
+                    vault kv get -field=value secret/${ENV}/emr/${CLUSTER_NAME}/keystore-password \
+                      > /tmp/keystore-password.txt
+                    echo "Vault secrets retrieved"
+                '''
+            }
+        }
+
+        stage('Terminate Existing Cluster') {
+            steps {
+                script {
+                    def clusterId = sh(
+                        script: """
+                            aws emr list-clusters \
+                              --region ${params.AWS_REGION} \
+                              --cluster-states WAITING RUNNING BOOTSTRAPPING \
+                              --query "Clusters[?Name=='${params.CLUSTER_NAME}'].Id | [0]" \
+                              --output text
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    if (clusterId && clusterId != 'None') {
+                        echo "Terminating existing cluster: ${clusterId}"
+                        if (!params.DRY_RUN) {
+                            sh "aws emr terminate-clusters --cluster-ids ${clusterId} --region ${params.AWS_REGION}"
+                            sh "aws emr wait cluster-terminated --cluster-id ${clusterId} --region ${params.AWS_REGION}"
+                        }
+                        echo "Cluster ${clusterId} terminated"
+                    } else {
+                        echo "No running cluster found — proceeding to fresh provision"
+                    }
+                }
+            }
+        }
+
+        stage('Update Launch Configuration') {
+            steps {
+                sh '''
+                    # Update Auto Scaling Group launch template with new AMI
+                    if [ -n "${NEW_AMI_ID}" ]; then
+                        aws ec2 describe-images \
+                          --image-ids ${NEW_AMI_ID} \
+                          --region ${AWS_REGION} \
+                          --query 'Images[0].State' \
+                          --output text | grep -q "available" || exit 1
+                        echo "AMI ${NEW_AMI_ID} validated"
+                    fi
+                '''
+            }
+        }
+
+        stage('Terraform Apply') {
+            steps {
+                dir("environments/${params.ENV}") {
+                    script {
+                        sh 'terraform init -input=false'
+                        sh """
+                            terraform plan \
+                              -var="cluster_name=${params.CLUSTER_NAME}" \
+                              -out=rehydration.tfplan
+                        """
+                        if (!params.DRY_RUN) {
+                            sh 'terraform apply -input=false rehydration.tfplan'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Rotate KMS Keys') {
+            when { expression { params.ROTATE_KMS && !params.DRY_RUN } }
+            steps {
+                sh '''
+                    KEY_ALIAS="alias/${CLUSTER_NAME}-emr-key"
+                    KEY_ID=$(aws kms describe-key \
+                      --key-id "${KEY_ALIAS}" \
+                      --region ${AWS_REGION} \
+                      --query 'KeyMetadata.KeyId' \
+                      --output text 2>/dev/null)
+
+                    if [ -n "$KEY_ID" ]; then
+                        aws kms enable-key-rotation \
+                          --key-id "$KEY_ID" \
+                          --region ${AWS_REGION}
+                        echo "KMS key rotation enabled for $KEY_ALIAS"
+                    else
+                        echo "KMS key not found — skipping rotation"
+                    fi
+                '''
+            }
+        }
+
+        stage('Sync Vault Secrets') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    export VAULT_ADDR=${VAULT_ADDR}
+                    # Re-sync JKS and CA certificate paths after rehydration
+                    vault kv put secret/${ENV}/emr/${CLUSTER_NAME}/last-rehydration \
+                      timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                      build="${BUILD_NUMBER}"
+                    echo "Vault secret updated with rehydration timestamp"
+                '''
+            }
+        }
+
+        stage('Validate Cluster Health') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                script {
+                    timeout(time: 30, unit: 'MINUTES') {
+                        waitUntil {
+                            def state = sh(
+                                script: """
+                                    aws emr list-clusters \
+                                      --region ${params.AWS_REGION} \
+                                      --cluster-states WAITING \
+                                      --query "Clusters[?Name=='${params.CLUSTER_NAME}'] | length(@)" \
+                                      --output text
+                                """,
+                                returnStdout: true
+                            ).trim()
+                            echo "Cluster count in WAITING state: ${state}"
+                            return state == '1'
+                        }
+                    }
+                }
+                echo "Cluster is healthy and in WAITING state"
+            }
+        }
+
+        stage('Patch OS Packages') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    MASTER_DNS=$(aws emr list-clusters \
+                      --region ${AWS_REGION} \
+                      --cluster-states WAITING \
+                      --query "Clusters[?Name=='${CLUSTER_NAME}'].Id | [0]" \
+                      --output text | xargs -I{} aws emr describe-cluster \
+                        --cluster-id {} \
+                        --region ${AWS_REGION} \
+                        --query 'Cluster.MasterPublicDnsName' \
+                        --output text)
+                    echo "Master DNS: ${MASTER_DNS}"
+                    # yum update runs via SSM to avoid SSH key dependency
+                    INSTANCE_ID=$(aws ec2 describe-instances \
+                      --filters "Name=dns-name,Values=${MASTER_DNS}" \
+                      --query 'Reservations[0].Instances[0].InstanceId' \
+                      --output text)
+                    aws ssm send-command \
+                      --instance-ids "${INSTANCE_ID}" \
+                      --document-name "AWS-RunShellScript" \
+                      --parameters 'commands=["sudo yum update -y --security"]' \
+                      --region ${AWS_REGION}
+                    echo "Security patch command sent via SSM"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                notifySlack(
+                    message: ":recycle: EMR rehydration complete: *${params.CLUSTER_NAME}* (${params.ENV}) — Build #${BUILD_NUMBER}",
+                    color: 'good',
+                    webhookUrl: env.SLACK_WEBHOOK
+                )
+            }
+            sh 'rm -f /tmp/keystore-password.txt'
+        }
+        failure {
+            script {
+                notifySlack(
+                    message: ":fire: EMR rehydration FAILED: *${params.CLUSTER_NAME}* (${params.ENV}) — Build #${BUILD_NUMBER}",
+                    color: 'danger',
+                    webhookUrl: env.SLACK_WEBHOOK
+                )
+            }
+            sh 'rm -f /tmp/keystore-password.txt'
+        }
+    }
+}

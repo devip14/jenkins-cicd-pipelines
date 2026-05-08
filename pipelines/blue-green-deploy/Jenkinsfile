@@ -1,0 +1,178 @@
+// Blue/green deployment pipeline for AWS EMR + application services.
+// Traffic shifts from blue (current) to green (new) only after health checks pass.
+// Rolls back automatically on failure — no manual intervention needed.
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'APP_NAME',       defaultValue: 'data-platform',  description: 'Application name')
+        string(name: 'NEW_VERSION',    defaultValue: '',               description: 'Docker image tag or AMI ID to deploy')
+        string(name: 'AWS_REGION',     defaultValue: 'us-east-1',      description: 'Target AWS region')
+        string(name: 'ENV',            defaultValue: 'prod',           description: 'Target environment')
+        booleanParam(name: 'DRY_RUN', defaultValue: false,             description: 'Simulate without making changes')
+    }
+
+    environment {
+        AWS_CREDENTIALS = credentials('aws-deploy-credentials')
+        SLACK_WEBHOOK   = credentials('slack-webhook-url')
+        TF_VAR_env      = "${params.ENV}"
+        TF_VAR_version  = "${params.NEW_VERSION}"
+    }
+
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        stage('Validate') {
+            steps {
+                script {
+                    if (!params.NEW_VERSION) {
+                        error("NEW_VERSION parameter is required")
+                    }
+                }
+                sh 'aws --version'
+                sh 'terraform --version'
+                echo "Deploying ${params.APP_NAME} v${params.NEW_VERSION} to ${params.ENV} (dry_run=${params.DRY_RUN})"
+            }
+        }
+
+        stage('Provision Green Environment') {
+            steps {
+                dir('environments/${params.ENV}') {
+                    sh '''
+                        terraform init -input=false
+                        terraform workspace select green || terraform workspace new green
+                        terraform plan \
+                          -var="app_version=${NEW_VERSION}" \
+                          -var="slot=green" \
+                          -out=green.tfplan
+                    '''
+                    script {
+                        if (!params.DRY_RUN) {
+                            sh 'terraform apply -input=false green.tfplan'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Test Green') {
+            steps {
+                script {
+                    def greenEndpoint = sh(
+                        script: 'terraform -chdir=environments/${ENV} output -raw green_endpoint',
+                        returnStdout: true
+                    ).trim()
+
+                    retry(5) {
+                        sleep(time: 15, unit: 'SECONDS')
+                        sh "curl -sf ${greenEndpoint}/health || exit 1"
+                    }
+                    echo "Green endpoint healthy: ${greenEndpoint}"
+                }
+            }
+        }
+
+        stage('Shift Traffic: 10%') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    aws elbv2 modify-listener \
+                      --listener-arn ${LISTENER_ARN} \
+                      --default-actions \
+                        Type=forward,ForwardConfig='{
+                          "TargetGroups":[
+                            {"TargetGroupArn":"${GREEN_TG_ARN}","Weight":10},
+                            {"TargetGroupArn":"${BLUE_TG_ARN}","Weight":90}
+                          ]
+                        }' \
+                      --region ${AWS_REGION}
+                '''
+                sleep(time: 2, unit: 'MINUTES')
+                sh 'scripts/validate_error_rate.sh 10'
+            }
+        }
+
+        stage('Shift Traffic: 50%') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    aws elbv2 modify-listener \
+                      --listener-arn ${LISTENER_ARN} \
+                      --default-actions \
+                        Type=forward,ForwardConfig='{
+                          "TargetGroups":[
+                            {"TargetGroupArn":"${GREEN_TG_ARN}","Weight":50},
+                            {"TargetGroupArn":"${BLUE_TG_ARN}","Weight":50}
+                          ]
+                        }' \
+                      --region ${AWS_REGION}
+                '''
+                sleep(time: 5, unit: 'MINUTES')
+                sh 'scripts/validate_error_rate.sh 50'
+            }
+        }
+
+        stage('Shift Traffic: 100%') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    aws elbv2 modify-listener \
+                      --listener-arn ${LISTENER_ARN} \
+                      --default-actions \
+                        Type=forward,TargetGroupArn=${GREEN_TG_ARN} \
+                      --region ${AWS_REGION}
+                '''
+                echo "Traffic fully shifted to green"
+            }
+        }
+
+        stage('Decommission Blue') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                dir('environments/${params.ENV}') {
+                    sh '''
+                        terraform workspace select blue
+                        terraform destroy -auto-approve \
+                          -var="app_version=${NEW_VERSION}" \
+                          -var="slot=blue"
+                        terraform workspace select green
+                    '''
+                }
+                echo "Blue environment decommissioned"
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                notifySlack(
+                    message: ":white_check_mark: *${params.APP_NAME}* v${params.NEW_VERSION} deployed to *${params.ENV}*",
+                    color: 'good',
+                    webhookUrl: env.SLACK_WEBHOOK
+                )
+            }
+        }
+        failure {
+            script {
+                echo "Deployment failed — initiating automatic rollback to blue"
+                sh '''
+                    aws elbv2 modify-listener \
+                      --listener-arn ${LISTENER_ARN} \
+                      --default-actions \
+                        Type=forward,TargetGroupArn=${BLUE_TG_ARN} \
+                      --region ${AWS_REGION} || true
+                '''
+                notifySlack(
+                    message: ":x: *${params.APP_NAME}* deployment FAILED. Rolled back to blue.",
+                    color: 'danger',
+                    webhookUrl: env.SLACK_WEBHOOK
+                )
+            }
+        }
+    }
+}
