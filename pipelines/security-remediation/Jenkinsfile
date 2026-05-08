@@ -1,0 +1,378 @@
+// Security vulnerability remediation pipeline for EMR and EC2 environments.
+// Driven by Secure Guardian compliance reports — parses findings, patches AMIs,
+// updates ASG launch configs, runs OS-level patching via SSM, then validates
+// and generates a remediation summary for Change Management.
+//
+// Mirrors the monthly remediation cycle run at Capital One across EMR environments.
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'ENV',
+               defaultValue: 'prod',
+               description: 'Target environment (dev/staging/prod)')
+        string(name: 'SECURE_GUARDIAN_REPORT_S3_KEY',
+               defaultValue: '',
+               description: 'S3 key of the Secure Guardian CSV report (e.g. reports/2026-05/sg-report.csv)')
+        string(name: 'NEW_AMI_ID',
+               defaultValue: '',
+               description: 'Hardened AMI ID to roll out. Leave blank to use latest golden AMI from SSM Parameter Store.')
+        string(name: 'AWS_REGION',
+               defaultValue: 'us-east-1',
+               description: 'AWS region')
+        booleanParam(name: 'PATCH_OS',
+               defaultValue: true,
+               description: 'Run yum security update on running instances via SSM')
+        booleanParam(name: 'UPDATE_ASG',
+               defaultValue: true,
+               description: 'Update Auto Scaling Group launch templates with new AMI')
+        booleanParam(name: 'DRY_RUN',
+               defaultValue: false,
+               description: 'Parse and plan only — make no changes')
+        string(name: 'CHANGE_TICKET',
+               defaultValue: '',
+               description: 'ServiceNow change ticket number (required for prod)')
+    }
+
+    environment {
+        AWS_CREDENTIALS  = credentials('aws-security-credentials')
+        PAGERDUTY_KEY    = credentials('pagerduty-routing-key')
+        SLACK_WEBHOOK    = credentials('slack-webhook-url')
+        REPORT_BUCKET    = "${env.REMEDIATION_REPORT_BUCKET ?: 'platform-compliance-reports'}"
+        REPORT_S3_KEY    = "${params.SECURE_GUARDIAN_REPORT_S3_KEY}"
+    }
+
+    options {
+        timeout(time: 4, unit: 'HOURS')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+        stage('Validate Inputs') {
+            steps {
+                script {
+                    if (params.ENV == 'prod' && !params.CHANGE_TICKET) {
+                        error("CHANGE_TICKET is required for prod remediations — open a ServiceNow CHG before proceeding")
+                    }
+                    if (!params.SECURE_GUARDIAN_REPORT_S3_KEY) {
+                        error("SECURE_GUARDIAN_REPORT_S3_KEY is required")
+                    }
+                    echo "Change ticket: ${params.CHANGE_TICKET ?: 'N/A (non-prod)'}"
+                    echo "Dry run: ${params.DRY_RUN}"
+                }
+                sh 'aws sts get-caller-identity --region ${AWS_REGION}'
+            }
+        }
+
+        stage('Fetch Secure Guardian Report') {
+            steps {
+                sh """
+                    aws s3 cp s3://${REPORT_BUCKET}/${REPORT_S3_KEY} sg-report.csv \
+                      --region ${AWS_REGION}
+                    wc -l sg-report.csv
+                """
+                archiveArtifacts artifacts: 'sg-report.csv', fingerprint: true
+            }
+        }
+
+        stage('Parse Vulnerabilities') {
+            steps {
+                sh """
+                    python3 scripts/parse_secure_guardian.py \
+                      --report sg-report.csv \
+                      --env ${params.ENV} \
+                      --output findings.json
+
+                    echo "=== Vulnerability Summary ==="
+                    python3 -c "
+import json
+with open('findings.json') as f:
+    data = json.load(f)
+summary = data.get('summary', {})
+print(f'Critical: {summary.get(\"CRITICAL\", 0)}')
+print(f'High:     {summary.get(\"HIGH\", 0)}')
+print(f'Medium:   {summary.get(\"MEDIUM\", 0)}')
+print(f'Total affected resources: {len(data.get(\"affected_resources\", []))}')
+"
+                """
+                archiveArtifacts artifacts: 'findings.json', fingerprint: true
+
+                script {
+                    def findings = readJSON file: 'findings.json'
+                    def critical  = findings.summary?.CRITICAL ?: 0
+                    if (critical > 0) {
+                        sendPagerDutyAlert(
+                            summary:     "${critical} CRITICAL vulnerabilities found in ${params.ENV} — remediation pipeline started",
+                            severity:    'warning',
+                            routingKey:  env.PAGERDUTY_KEY,
+                            dedupKey:    "sg-remediation-${BUILD_NUMBER}"
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Resolve Target AMI') {
+            steps {
+                script {
+                    def amiId = params.NEW_AMI_ID
+                    if (!amiId) {
+                        amiId = sh(
+                            script: """
+                                aws ssm get-parameter \
+                                  --name "/platform/${params.ENV}/golden-ami-id" \
+                                  --region ${params.AWS_REGION} \
+                                  --query 'Parameter.Value' \
+                                  --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+                        echo "Using golden AMI from SSM: ${amiId}"
+                    }
+
+                    // Validate AMI exists and is available
+                    sh """
+                        aws ec2 describe-images \
+                          --image-ids ${amiId} \
+                          --region ${params.AWS_REGION} \
+                          --query 'Images[0].State' \
+                          --output text | grep -q available || \
+                          (echo "AMI ${amiId} is not available" && exit 1)
+                    """
+                    env.RESOLVED_AMI_ID = amiId
+                    echo "Resolved AMI: ${amiId}"
+                }
+            }
+        }
+
+        stage('Update ASG Launch Templates') {
+            when {
+                allOf {
+                    expression { params.UPDATE_ASG }
+                    expression { !params.DRY_RUN }
+                }
+            }
+            steps {
+                sh """
+                    chmod +x scripts/update_asg_launch_config.sh
+                    scripts/update_asg_launch_config.sh \
+                      --env ${params.ENV} \
+                      --ami-id ${RESOLVED_AMI_ID} \
+                      --region ${params.AWS_REGION} \
+                      --findings findings.json
+                """
+            }
+        }
+
+        stage('Update EMR Security Groups') {
+            when { expression { !params.DRY_RUN } }
+            steps {
+                sh '''
+                    # Read affected security groups from findings
+                    SG_IDS=$(python3 -c "
+import json
+with open('findings.json') as f:
+    data = json.load(f)
+sgs = [r['resource_id'] for r in data.get('affected_resources', [])
+       if r['resource_type'] == 'security_group']
+print(' '.join(sgs))
+")
+                    echo "Affected security groups: ${SG_IDS}"
+
+                    for SG_ID in $SG_IDS; do
+                        echo "Remediating security group: $SG_ID"
+
+                        # Remove overly permissive ingress rules (0.0.0.0/0 on sensitive ports)
+                        INGRESS_RULES=$(aws ec2 describe-security-groups \
+                          --group-ids "$SG_ID" \
+                          --region ${AWS_REGION} \
+                          --query 'SecurityGroups[0].IpPermissions[?IpRanges[?CidrIp==`0.0.0.0/0`] && (FromPort==`22` || FromPort==`3306` || FromPort==`5439`)]' \
+                          --output json)
+
+                        if [ "$INGRESS_RULES" != "[]" ] && [ -n "$INGRESS_RULES" ]; then
+                            aws ec2 revoke-security-group-ingress \
+                              --group-id "$SG_ID" \
+                              --ip-permissions "$INGRESS_RULES" \
+                              --region ${AWS_REGION}
+                            echo "  Revoked public ingress rules on $SG_ID"
+                        else
+                            echo "  No overly permissive rules on $SG_ID"
+                        fi
+                    done
+                '''
+            }
+        }
+
+        stage('OS Patching via SSM') {
+            when {
+                allOf {
+                    expression { params.PATCH_OS }
+                    expression { !params.DRY_RUN }
+                }
+            }
+            steps {
+                script {
+                    sh '''
+                        # Get instance IDs of affected resources
+                        INSTANCE_IDS=$(python3 -c "
+import json
+with open('findings.json') as f:
+    data = json.load(f)
+instances = [r['resource_id'] for r in data.get('affected_resources', [])
+             if r['resource_type'] == 'ec2_instance']
+print(' '.join(instances[:50]))  # SSM send-command limit
+")
+                        echo "Patching instances: ${INSTANCE_IDS}"
+
+                        if [ -z "$INSTANCE_IDS" ]; then
+                            echo "No EC2 instances to patch"
+                            exit 0
+                        fi
+
+                        COMMAND_ID=$(aws ssm send-command \
+                          --instance-ids $INSTANCE_IDS \
+                          --document-name "AWS-RunPatchBaseline" \
+                          --parameters "Operation=Install,RebootOption=NoReboot" \
+                          --region ${AWS_REGION} \
+                          --comment "Security remediation build ${BUILD_NUMBER}" \
+                          --query 'Command.CommandId' \
+                          --output text)
+
+                        echo "SSM command ID: $COMMAND_ID"
+                        echo "$COMMAND_ID" > /tmp/ssm-command-id.txt
+                    '''
+
+                    // Wait for SSM command to complete
+                    timeout(time: 45, unit: 'MINUTES') {
+                        waitUntil {
+                            def commandId = readFile('/tmp/ssm-command-id.txt').trim()
+                            def status = sh(
+                                script: """
+                                    aws ssm list-command-invocations \
+                                      --command-id ${commandId} \
+                                      --region ${params.AWS_REGION} \
+                                      --query 'CommandInvocations[*].Status' \
+                                      --output text | tr '\\t' '\\n' | sort -u
+                                """,
+                                returnStdout: true
+                            ).trim()
+                            echo "SSM patch status: ${status}"
+                            return !status.contains('InProgress') && !status.contains('Pending')
+                        }
+                    }
+
+                    sh '''
+                        COMMAND_ID=$(cat /tmp/ssm-command-id.txt)
+                        FAILED=$(aws ssm list-command-invocations \
+                          --command-id $COMMAND_ID \
+                          --region ${AWS_REGION} \
+                          --query 'CommandInvocations[?Status==`Failed`].InstanceId' \
+                          --output text)
+                        if [ -n "$FAILED" ]; then
+                            echo "WARNING: Patching failed on instances: $FAILED"
+                        else
+                            echo "All instances patched successfully"
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Remediation') {
+            steps {
+                sh """
+                    python3 scripts/parse_secure_guardian.py \
+                      --report sg-report.csv \
+                      --env ${params.ENV} \
+                      --validate \
+                      --ami-id ${RESOLVED_AMI_ID} \
+                      --output validation-report.json \
+                      --region ${params.AWS_REGION}
+
+                    python3 -c "
+import json, sys
+with open('validation-report.json') as f:
+    report = json.load(f)
+print('=== Remediation Validation ===')
+print(f'Remediated:   {report.get(\"remediated\", 0)}')
+print(f'Still open:   {report.get(\"still_open\", 0)}')
+print(f'Not assessed: {report.get(\"skipped\", 0)}')
+if report.get('still_open', 0) > 0:
+    print('OPEN findings:')
+    for f in report.get('open_findings', []):
+        print(f'  [{f[\"severity\"]}] {f[\"resource_id\"]}: {f[\"finding\"]}')
+"
+                """
+                archiveArtifacts artifacts: 'validation-report.json', fingerprint: true
+            }
+        }
+
+        stage('Generate Change Record') {
+            steps {
+                sh """
+                    python3 - <<'EOF'
+import json, datetime
+
+with open('findings.json') as f:
+    findings = json.load(f)
+with open('validation-report.json') as f:
+    validation = json.load(f)
+
+report = {
+    "change_ticket":     "${params.CHANGE_TICKET or 'N/A'}",
+    "environment":       "${params.ENV}",
+    "build_number":      "${BUILD_NUMBER}",
+    "ami_deployed":      "${RESOLVED_AMI_ID}",
+    "dry_run":           ${params.DRY_RUN},
+    "executed_at":       datetime.datetime.utcnow().isoformat() + 'Z',
+    "vulnerabilities_found":      findings.get('summary', {}),
+    "remediated":                 validation.get('remediated', 0),
+    "still_open":                 validation.get('still_open', 0),
+    "asg_updated":        ${params.UPDATE_ASG},
+    "os_patching_applied": ${params.PATCH_OS},
+}
+
+with open('change-record.json', 'w') as f:
+    json.dump(report, f, indent=2)
+print(json.dumps(report, indent=2))
+EOF
+                """
+                archiveArtifacts artifacts: 'change-record.json', fingerprint: true
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                def validation = readJSON file: 'validation-report.json'
+                def stillOpen  = validation.still_open ?: 0
+                def remediated = validation.remediated ?: 0
+                def msg = ":white_check_mark: *Security remediation complete* (${params.ENV})\n" +
+                          "Remediated: ${remediated} | Still open: ${stillOpen} | AMI: ${env.RESOLVED_AMI_ID}\n" +
+                          "Change ticket: ${params.CHANGE_TICKET ?: 'N/A'} | Build: #${BUILD_NUMBER}"
+                notifySlack(message: msg, color: stillOpen > 0 ? 'warning' : 'good', webhookUrl: env.SLACK_WEBHOOK)
+            }
+        }
+        failure {
+            script {
+                notifySlack(
+                    message: ":fire: *Security remediation FAILED* (${params.ENV}) — Build #${BUILD_NUMBER}. Manual intervention required.",
+                    color: 'danger',
+                    webhookUrl: env.SLACK_WEBHOOK
+                )
+                sendPagerDutyAlert(
+                    summary:  "Security remediation pipeline failed for ${params.ENV} — Build #${BUILD_NUMBER}",
+                    severity: 'error',
+                    routingKey: env.PAGERDUTY_KEY,
+                    dedupKey: "sg-remediation-failed-${BUILD_NUMBER}"
+                )
+            }
+        }
+        always {
+            sh 'rm -f /tmp/ssm-command-id.txt sg-report.csv'
+        }
+    }
+}
